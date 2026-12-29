@@ -15,8 +15,10 @@ Two diarization engines, chosen at startup via ENGINE:
   - sherpa   (default): sherpa-onnx — pyannote-3.0 segmentation (ONNX) + a
              speaker-embedding extractor (WeSpeaker CAM++) + fast clustering.
              ~35 MB of ONNX, no PyTorch, ~10x faster than pyannote on the Pi's
-             CPU. Speaker count is auto-detected from a cosine threshold
-             (SHERPA_CLUSTER_THRESHOLD) unless num_speakers is supplied.
+             CPU. Unless num_speakers is supplied, the speaker count is
+             auto-detected: threshold clustering (SHERPA_CLUSTER_THRESHOLD),
+             then a second pass that folds spurious speakers into real ones
+             (see _merge_spurious_speakers).
   - pyannote: pyannote.audio + torch — higher accuracy on speaker counting /
              boundaries, but runs slower than real-time on the arm64 CPU.
 
@@ -54,12 +56,19 @@ SHERPA_EMB_MODEL = os.environ.get(
     "SHERPA_EMBEDDING_MODEL",
     "/app/models/3dspeaker_campplus_sv_zh_en.onnx",
 )
-# Cosine-distance threshold for auto speaker-count detection: smaller -> more
-# speakers, larger -> fewer. 0.7 (was 0.5) — 0.5 over-split long conversations;
-# 0.7 is the best auto setting that still holds a 4-speaker reference clip at 4.
-# Auto-counting is inherently approximate on long multilingual audio; pass
-# num_speakers to force an exact count (threshold then ignored).
+# Cosine-distance threshold for the first clustering pass: smaller -> more
+# speakers, larger -> fewer. No value works alone: over-splitting grows with audio
+# length (a 28-min two-person interview -> 15 speakers), so this pass is allowed to
+# over-split and _merge_spurious_speakers cleans up. num_speakers bypasses both.
 SHERPA_THRESHOLD = float(os.environ.get("SHERPA_CLUSTER_THRESHOLD", "0.7"))
+# Second pass. A detected speaker is real only with at least MIN_SPEAKER_SEC of
+# speech and MIN_SPEAKER_SHARE of the total; two real speakers are the same person
+# above MERGE_SIMILARITY (cosine of voiceprints). Tuned on long recordings (2-person
+# interviews, 4-person AMI meetings) and 12 VoxConverse clips. The floor must scale
+# with length: a fixed 10 s swallowed real speakers in short many-voice clips.
+MIN_SPEAKER_SEC = 3.0
+MIN_SPEAKER_SHARE = 0.02
+MERGE_SIMILARITY = 0.65
 SHERPA_NUM_THREADS = int(os.environ.get("SHERPA_NUM_THREADS", "4"))
 
 TARGET_SR = 16000
@@ -67,6 +76,7 @@ TARGET_SR = 16000
 # Loaded at startup; exactly one of these is populated depending on ENGINE.
 _pipeline = None      # pyannote Pipeline
 _sd = None            # sherpa OfflineSpeakerDiarization (auto-count default)
+_embedder = None      # sherpa SpeakerEmbeddingExtractor (second pass), lazy
 
 # Serialize the heavy CPU work: two concurrent multi-threaded diarizations would
 # oversubscribe the 8 cores and run slower than one-at-a-time.
@@ -202,15 +212,86 @@ def _read_wav_16k_mono(path: str):
     return np.ascontiguousarray(audio), sr
 
 
+def _voiceprints(audio, turns: list[dict]):
+    """Per turn, the duration-weighted sum of unit speaker embeddings of up to two
+    3-second windows. Two are enough: embedding every window costs ~4x more and
+    scored the same."""
+    global _embedder
+    import numpy as np
+    import sherpa_onnx
+
+    if _embedder is None:
+        _embedder = sherpa_onnx.SpeakerEmbeddingExtractor(
+            sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+                model=SHERPA_EMB_MODEL, num_threads=SHERPA_NUM_THREADS
+            )
+        )
+    window = 3 * TARGET_SR
+    prints = []
+    for t in turns:
+        start, end = int(t["start"] * TARGET_SR), int(t["end"] * TARGET_SR)
+        total = np.zeros(_embedder.dim)
+        for s in (start, start + window):
+            e = min(s + window, end)
+            if s != start and e - s < 0.4 * TARGET_SR:
+                break
+            stream = _embedder.create_stream()
+            # at least 0.5 s of audio, the extractor needs some context
+            stream.accept_waveform(TARGET_SR, audio[s:max(e, s + TARGET_SR // 2)])
+            stream.input_finished()
+            v = np.array(_embedder.compute(stream))
+            total += v / np.linalg.norm(v) * (e - s) / TARGET_SR
+        prints.append(total)
+    return np.array(prints)
+
+
+def _merge_spurious_speakers(audio, turns: list[dict]) -> list[dict]:
+    """Fix the over-split speaker labels of threshold clustering: drop speakers with
+    too little speech, merge the ones that sound alike, then give every turn to the
+    closest remaining voice."""
+    import numpy as np
+
+    if len({t["speaker"] for t in turns}) < 2:
+        return turns
+    prints = _voiceprints(audio, turns)
+    speech: dict[str, float] = {}
+    members: dict[str, list[int]] = {}
+    for i, t in enumerate(turns):
+        speech[t["speaker"]] = speech.get(t["speaker"], 0.0) + t["end"] - t["start"]
+        members.setdefault(t["speaker"], []).append(i)
+    total = sum(speech.values())
+    floor = max(MIN_SPEAKER_SEC, MIN_SPEAKER_SHARE * total)
+    groups = [members[s] for s in speech if speech[s] >= floor] or [members[max(speech, key=speech.get)]]
+
+    def centroids():
+        c = np.array([prints[g].sum(axis=0) for g in groups])
+        return c / np.linalg.norm(c, axis=1, keepdims=True)
+
+    while len(groups) > 1:
+        c = centroids()
+        sim = c @ c.T
+        np.fill_diagonal(sim, -1.0)
+        a, b = np.unravel_index(sim.argmax(), sim.shape)
+        if sim[a, b] < MERGE_SIMILARITY:
+            break
+        groups[a] = groups[a] + groups[b]
+        del groups[b]
+
+    closest = (prints @ centroids().T).argmax(axis=1)
+    logger.info("speakers: %d after clustering -> %d after merging", len(speech), len(groups))
+    return [{**t, "speaker": f"SPEAKER_{k:02d}"} for t, k in zip(turns, closest)]
+
+
 def _diarize_sherpa(path: str, num_speakers: int | None) -> list[dict]:
     audio, _ = _read_wav_16k_mono(path)
     sd = _sd if not num_speakers else _build_sherpa(num_clusters=num_speakers)
     result = sd.process(audio).sort_by_start_time()
-    return [
+    turns = [
         {"start": round(seg.start, 3), "end": round(seg.end, 3),
          "speaker": f"SPEAKER_{seg.speaker:02d}"}
         for seg in result
     ]
+    return turns if num_speakers else _merge_spurious_speakers(audio, turns)
 
 
 def _diarize_pyannote(path: str, num_speakers: int | None, max_speakers: int | None) -> list[dict]:
