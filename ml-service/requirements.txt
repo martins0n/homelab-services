@@ -11,4 +11,6 @@ numpy
 # Optional higher-accuracy engine (ENGINE=pyannote); pulls torch (see Dockerfile).
 pyannote.audio==4.0.4
 soundfile==0.13.1
-yt-dlp
+# pyannote.audio dependency; 3.x needs torch>=2.14 and would replace our +cpu torch.
+pytorch-metric-learning==2.9.0
+# yt-dlp is installed in the Dockerfile, in its own late layer.

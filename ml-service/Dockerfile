@@ -1,4 +1,6 @@
-FROM python:3.10-slim
+# yt-dlp dropped Python 3.10: on 3.10 pip silently installs an old release, which
+# YouTube answers with 403. Keep this on a Python version yt-dlp still supports.
+FROM python:3.12-slim
 
 # ffmpeg + libsndfile for audio I/O; ffmpeg/yt-dlp also used to fetch audio from a
 # URL; curl downloads the sherpa-onnx diarization models at build time; bzip2 is
@@ -24,7 +26,9 @@ RUN pip install --no-cache-dir \
     --extra-index-url https://download.pytorch.org/whl/cpu
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# Repeating the torch pin makes a conflicting dependency fail the build instead of
+# silently swapping in the CUDA wheel (+6 GB).
+RUN pip install --no-cache-dir torch==2.12.0+cpu -r requirements.txt
 
 # Pre-download the sherpa-onnx diarization models so the default engine starts
 # offline and the image is self-contained. These live OUTSIDE the /models volume
@@ -38,9 +42,14 @@ RUN mkdir -p /app/models && cd /app/models \
         "${SHERPA_REL}/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2" \
     && tar xjf seg.tar.bz2 && rm seg.tar.bz2 \
     && curl -fsSL -o "wespeaker_en_voxceleb_CAM++.onnx" \
-        "${SHERPA_REL}/speaker-recongition-models/wespeaker_en_voxceleb_CAM%2B%2B.onnx" \
-    && curl -fsSL -o "3dspeaker_campplus_sv_zh_en.onnx" \
-        "${SHERPA_REL}/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+        "${SHERPA_REL}/speaker-recongition-models/wespeaker_en_voxceleb_CAM%2B%2B.onnx"
+
+# The default embedder comes from our own 2026-05-31 image, not the sherpa release:
+# upstream replaced 3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx under
+# the same URL, and the new file over-splits speakers at threshold 0.7 (4-speaker
+# reference clip -> 5). Don't delete that image from ghcr.
+COPY --from=ghcr.io/martins0n/homelab-services/ml-service@sha256:9f0524674f1c52b3ec29fb40645098eac0666f4867fd00156c7465c488f2d1bf \
+    /app/models/3dspeaker_campplus_sv_zh_en.onnx /app/models/3dspeaker_campplus_sv_zh_en.onnx
 
 # Pre-download Piper TTS voices (sherpa-onnx VITS) so the bot can read translated
 # transcripts aloud (Android Chrome's Read Aloud is broken on Telegraph pages).
@@ -52,6 +61,12 @@ RUN set -eux; mkdir -p /app/models/tts; cd /app/models/tts; \
         tar xjf "$v.tar.bz2"; \
         rm "$v.tar.bz2"; \
     done
+
+# yt-dlp goes last so bumping it doesn't rebuild torch or the models. Pinned because
+# an unpinned install stays frozen in CI's layer cache; bump when YouTube downloads
+# start failing with 403. deno = JS runtime yt-dlp needs for YouTube. Keep in sync
+# with support-bot-py/Dockerfile.
+RUN pip install --no-cache-dir "yt-dlp[default,deno]==2026.12.12"
 
 COPY app.py .
 
