@@ -1,62 +1,28 @@
 """Speaker-diarized YouTube transcripts.
 
 Pipeline:
-  1. download audio (yt-dlp) and transcode (ffmpeg)
-  2. get timed cues:
-       - primary: YouTube auto-captions in the original language (free, accurate)
-       - fallback: Groq Whisper ASR when the video has no captions
-  3. diarization turns from the separate ml-service (pyannote)
-  4. align each cue to the max-overlap speaker -> "Speaker N: ..." lines
-  5. translate to English preserving the speaker labels
-  6. publish to Telegraph
-
-Diarization itself is acoustic, so we always need the audio; only transcription
-is skipped when captions exist (the cheap, higher-quality path).
+  1. text and speakers:
+       - the video has captions: YouTube's own text in the original language (free,
+         accurate), turns from ml-service, each cue goes to the max-overlap speaker
+       - no captions: speakers.py cuts the audio by turn and transcribes each one
+  2. translate to English, keeping the speaker labels
+  3. publish to Telegraph
 """
 import asyncio
 import os
 import re
 import tempfile
 
-import httpx
 from loguru import logger
 from openai import AsyncOpenAI
-from youtube_transcript_api import NoTranscriptFound, YouTubeTranscriptApi
+from youtube_transcript_api import YouTubeTranscriptApi
 
 from settings import Settings
+from speakers import diarize_url, diarize_wav, to_wav16k, transcribe_by_speaker
 from tts_client import voice_for_speaker
-from video_translator import translate_labelled_lines
+from video_translator import translate_transcript
 from youtube import get_youtube_id
 from youtube_transcript import _create_telegraph_pages, _summarize
-
-
-async def _ffmpeg(in_bytes: bytes, in_ext: str, out_args: list[str]) -> bytes:
-    """Run ffmpeg on in-memory audio, returning the transcoded bytes via pipe."""
-    with tempfile.NamedTemporaryFile(suffix=f".{in_ext}", delete=False) as inf:
-        inf.write(in_bytes)
-        in_path = inf.name
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-y", "-i", in_path, *out_args, "pipe:1",
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
-        out, err = await proc.communicate()
-        if proc.returncode != 0 or not out:
-            raise RuntimeError(f"ffmpeg failed: {err.decode('utf-8', 'replace')[-400:]}")
-        return out
-    finally:
-        try:
-            os.unlink(in_path)
-        except OSError:
-            pass
-
-
-async def _to_wav16k(in_bytes: bytes, in_ext: str) -> bytes:
-    return await _ffmpeg(in_bytes, in_ext, ["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav"])
-
-
-async def _to_mp3_small(in_bytes: bytes, in_ext: str) -> bytes:
-    return await _ffmpeg(in_bytes, in_ext, ["-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", "-c:a", "libmp3lame", "-f", "mp3"])
 
 
 async def _download_audio(url: str, proxy: str | None) -> tuple[bytes, str]:
@@ -108,66 +74,6 @@ def _youtube_cues(video_id: str, proxies: dict | None) -> tuple[list[dict], str]
     return (cues, chosen.language_code) if cues else None
 
 
-async def _groq_word_cues(mp3_bytes: bytes, settings: Settings) -> tuple[list[dict], str]:
-    """Fallback ASR: Groq Whisper with word timestamps -> [{text,start,end}], lang."""
-    client = AsyncOpenAI(api_key=settings.groq_api_key, base_url=settings.groq_base_url)
-    resp = await client.audio.transcriptions.create(
-        model=settings.model_groq_whisper,
-        file=("audio.mp3", mp3_bytes),
-        response_format="verbose_json",
-        timestamp_granularities=["word"],
-    )
-    d = resp.model_dump() if hasattr(resp, "model_dump") else dict(resp)
-    cues = [
-        {"text": w["word"], "start": float(w["start"]), "end": float(w["end"])}
-        for w in (d.get("words") or [])
-    ]
-    return cues, d.get("language") or "unknown"
-
-
-def _parse_turns(data: dict) -> list[tuple[float, float, str]]:
-    return [(float(t["start"]), float(t["end"]), t["speaker"]) for t in data.get("turns", [])]
-
-
-def _scaled_timeout(duration_sec: float, settings: Settings) -> "httpx.Timeout":
-    """Read timeout scaled to audio length (pyannote on CPU runs ~real-time or
-    slower); connect stays short so an unreachable ml-service fails fast."""
-    read = max(
-        float(settings.diarize_timeout),
-        settings.diarize_timeout_base + duration_sec * settings.diarize_realtime_factor,
-    )
-    logger.info(f"diarize: ml-service read timeout = {read:.0f}s for ~{duration_sec/60:.0f} min audio")
-    return httpx.Timeout(read, connect=15.0)
-
-
-async def _diarize_url(
-    video_url: str, proxy: str | None, settings: Settings, duration_sec: float, num_speakers: int = -1
-) -> list[tuple[float, float, str]]:
-    """ml-service downloads the audio itself and returns speaker turns (captions path)."""
-    endpoint = settings.ml_service_url.rstrip("/") + "/diarize"
-    form = {"url": video_url}
-    if proxy:
-        form["proxy"] = proxy
-    if num_speakers and num_speakers > 0:
-        form["num_speakers"] = str(num_speakers)
-    async with httpx.AsyncClient(timeout=_scaled_timeout(duration_sec, settings)) as client:
-        r = await client.post(endpoint, data=form)
-        r.raise_for_status()
-        return _parse_turns(r.json())
-
-
-async def _diarize_file(
-    wav_bytes: bytes, settings: Settings, duration_sec: float, num_speakers: int = -1
-) -> list[tuple[float, float, str]]:
-    """Diarize already-downloaded audio (Groq-fallback path, reuses the download)."""
-    endpoint = settings.ml_service_url.rstrip("/") + "/diarize"
-    data = {"num_speakers": str(num_speakers)} if num_speakers and num_speakers > 0 else None
-    async with httpx.AsyncClient(timeout=_scaled_timeout(duration_sec, settings)) as client:
-        r = await client.post(endpoint, files={"file": ("audio.wav", wav_bytes, "audio/wav")}, data=data)
-        r.raise_for_status()
-        return _parse_turns(r.json())
-
-
 def align_cues_to_speakers(cues: list[dict], turns: list[tuple[float, float, str]]) -> str:
     """Assign each timed cue to the max-overlap speaker turn (nearest turn if no
     overlap, never a new speaker), merge consecutive, normalize to 'Speaker N:'."""
@@ -200,28 +106,6 @@ def align_cues_to_speakers(cues: list[dict], turns: list[tuple[float, float, str
             label_map[spk] = f"Speaker {len(label_map) + 1}"
         lines.append(f"{label_map[spk]}: {text}")
     return "\n".join(lines)
-
-
-async def _translate_preserving_labels(text: str, settings: Settings) -> str:
-    """Translate a diarized transcript to English, chunked on speaker-line
-    boundaries, keeping every 'Speaker N:' label intact."""
-    client = AsyncOpenAI(api_key=settings.openai_api_key)
-    lines = text.split("\n")
-    chunks, cur = [], ""
-    for ln in lines:
-        if cur and len(cur) + len(ln) + 1 > 12000:
-            chunks.append(cur)
-            cur = ln
-        else:
-            cur = f"{cur}\n{ln}" if cur else ln
-    if cur:
-        chunks.append(cur)
-
-    out = []
-    for i, chunk in enumerate(chunks):
-        logger.info(f"diarize-translate chunk {i + 1}/{len(chunks)} ({len(chunk)} chars)")
-        out.append(await translate_labelled_lines(chunk, client, settings) or chunk)
-    return "\n".join(out)
 
 
 _SPEAKER_LINE_RE = re.compile(r"^\s*Speaker\s+(\d+)\s*:\s*(.*)$")
@@ -264,7 +148,7 @@ async def process_youtube_diarize(url: str, num_speakers: int = -1) -> dict:
 
     # Captions first (free, no audio). If present, ml-service downloads the audio
     # itself for diarization so the bot never handles it. Only the no-caption
-    # fallback downloads audio here (reused for both Groq ASR and diarization).
+    # fallback downloads audio here, for both diarization and transcription.
     cues_lang = await asyncio.to_thread(_youtube_cues, video_id, proxies)
     if cues_lang:
         cues, lang = cues_lang
@@ -273,28 +157,27 @@ async def process_youtube_diarize(url: str, num_speakers: int = -1) -> dict:
         logger.info(
             f"diarize: using {len(cues)} caption cues ({lang}, ~{duration/60:.0f} min); ml-service will fetch audio"
         )
-        turns = await _diarize_url(url, proxy, settings, duration, num_speakers)
+        turns = await diarize_url(url, proxy, settings, duration, num_speakers)
+        diarized = align_cues_to_speakers(cues, turns)
     else:
-        logger.info("diarize: no captions, falling back to Groq ASR")
-        raw_audio, ext = await _download_audio(url, proxy)
-        wav = await _to_wav16k(raw_audio, ext)
-        mp3 = await _to_mp3_small(raw_audio, ext)
-        duration = len(wav) / 32000.0  # 16 kHz mono s16le → 32000 bytes/sec
-        turns_task = asyncio.create_task(_diarize_file(wav, settings, duration, num_speakers))
-        cues, lang = await _groq_word_cues(mp3, settings)
+        logger.info("diarize: no captions, transcribing the audio")
         source = "asr"
-        logger.info(f"diarize: Groq produced {len(cues)} word cues ({lang})")
-        turns = await turns_task
+        wav = await to_wav16k(*await _download_audio(url, proxy))
+        turns = await diarize_wav(wav, settings, num_speakers)
+        diarized, lang = await transcribe_by_speaker(
+            wav, turns, AsyncOpenAI(api_key=settings.openai_api_key), settings
+        )
 
     num_speakers = len({t[2] for t in turns})
     logger.info(f"diarize: {len(turns)} turns, {num_speakers} speakers")
 
-    diarized = align_cues_to_speakers(cues, turns)
     if not diarized:
         raise RuntimeError("diarize: empty aligned transcript")
 
     is_english = lang.lower().startswith("en")
-    translated = diarized if is_english else await _translate_preserving_labels(diarized, settings)
+    translated = diarized if is_english else await translate_transcript(
+        diarized, AsyncOpenAI(api_key=settings.openai_api_key), settings
+    )
 
     # Read-aloud audio (per-speaker voices) only when we actually translated to
     # English. For English or Russian sources the user listens to the original, so

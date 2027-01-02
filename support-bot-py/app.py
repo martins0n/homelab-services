@@ -336,8 +336,8 @@ async def handle_translate_video(msg: TelegramMessage):
     media = msg.video or msg.video_note or msg.voice
     logger.info(f"Received media for translation: chat_id={chat_id} file_id={media.file_id} size={media.file_size}")
 
-    # Sanity cap only — the real effective ceiling is OpenAI's 25 MB post-transcode
-    # mp3 limit (~50 minutes of audio). Larger files should be split by the sender.
+    # Sanity cap only. Without speaker labels (ml-service down) the ceiling is OpenAI's
+    # 25 MB per file, ~50 minutes of audio.
     _max_bytes = 500 * 1024 * 1024
     if media.file_size and media.file_size > _max_bytes:
         await telegram_bot.send_message(

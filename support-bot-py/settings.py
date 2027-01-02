@@ -29,8 +29,6 @@ class Settings(BaseSettings):
     model_transcript: str = "gpt-6-luna"
     reasoning_effort: str = "none"
     model_transcription: str = "gpt-transcribe"
-    # OpenAI shuts this down on 2027-02-26 and has no other model with speaker labels.
-    model_diarize: str = "gpt-4o-transcribe-diarize"
     x_telegram_bot_header: str
     openai_api_key: str
     context_size: int = 4096
@@ -41,7 +39,7 @@ class Settings(BaseSettings):
     news_default_days: int = 1  # Default days to look back for news
     news_channel_id: str | None = None  # Telegram channel ID to send newsletter to
     gmail_token_base64: str | None = None  # Base64 encoded token.pickle file
-    # Speaker diarization: ml-service (pyannote) + Groq Whisper ASR fallback
+    # Speaker diarization: ml-service
     ml_service_url: str = "http://ml-service:8000"
     # Diarization wait scales with audio length: max(floor, base + duration*factor).
     # pyannote on the Pi CPU runs ~real-time or slower, so a fixed timeout starves
@@ -49,6 +47,3 @@ class Settings(BaseSettings):
     diarize_timeout: int = 600  # floor, seconds
     diarize_timeout_base: int = 120  # constant overhead, seconds
     diarize_realtime_factor: float = 3.0  # seconds of wait per second of audio
-    groq_api_key: str | None = None
-    groq_base_url: str = "https://api.groq.com/openai/v1"
-    model_groq_whisper: str = "whisper-large-v3"

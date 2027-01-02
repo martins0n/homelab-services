@@ -5,11 +5,13 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 
+import httpx
 import openai as openai_exc
 from loguru import logger
 from openai import AsyncOpenAI
 
 from settings import Settings
+from speakers import diarize_wav, to_wav16k, transcribe_by_speaker
 
 _REFUSAL_PHRASES = (
     "i can't assist",
@@ -76,29 +78,25 @@ async def translate_labelled_lines(text: str, client: AsyncOpenAI, settings: Set
     return "\n".join(f"{label or ''}{translated.get(i) or body}" for i, (label, body) in enumerate(lines, 1))
 
 
-def _format_diarized_segments(segments: list[dict]) -> str:
-    """Merge consecutive same-speaker segments and format as 'Speaker N: text' lines.
-
-    Normalizes whatever raw label the diarize model returns (e.g. 'A', 'B',
-    'speaker_0') into 'Speaker 1', 'Speaker 2', etc., by first-appearance order.
-    """
-    if not segments:
-        return ""
-    label_map: dict[str, str] = {}
-    merged: list[tuple[str, str]] = []
-    for seg in segments:
-        raw = seg.get("speaker") or "Speaker 1"
-        if raw not in label_map:
-            label_map[raw] = f"Speaker {len(label_map) + 1}"
-        speaker = label_map[raw]
-        text = (seg.get("text") or "").strip()
-        if not text:
-            continue
-        if merged and merged[-1][0] == speaker:
-            merged[-1] = (speaker, merged[-1][1] + " " + text)
+async def translate_transcript(text: str, client: AsyncOpenAI, settings: Settings) -> str:
+    """Translate a diarized transcript to English, chunked on speaker-line
+    boundaries, keeping every 'Speaker N:' label intact."""
+    lines = text.split("\n")
+    chunks, cur = [], ""
+    for ln in lines:
+        if cur and len(cur) + len(ln) + 1 > 12000:
+            chunks.append(cur)
+            cur = ln
         else:
-            merged.append((speaker, text))
-    return "\n".join(f"{sp}: {tx}" for sp, tx in merged)
+            cur = f"{cur}\n{ln}" if cur else ln
+    if cur:
+        chunks.append(cur)
+
+    out = []
+    for i, chunk in enumerate(chunks):
+        logger.info(f"diarize-translate chunk {i + 1}/{len(chunks)} ({len(chunk)} chars)")
+        out.append(await translate_labelled_lines(chunk, client, settings) or chunk)
+    return "\n".join(out)
 
 
 def _ext(filename: str) -> str:
@@ -108,9 +106,7 @@ def _ext(filename: str) -> str:
 async def _to_mp3(file_bytes: bytes, filename: str) -> bytes:
     """Transcode any audio/video to 16kHz mono mp3 via ffmpeg.
 
-    gpt-audio only accepts wav/mp3, and the transcription endpoints
-    have been observed to 500 on some Telegram mp4 files. Normalizing to mp3
-    unblocks both paths.
+    The transcription endpoint has been observed to 500 on some Telegram mp4 files.
     """
     if _ext(filename) == "mp3":
         return file_bytes
@@ -159,38 +155,17 @@ def _is_refusal(text: str | None) -> bool:
 
 
 async def _translate_diarize(
-    mp3_bytes: bytes,
+    file_bytes: bytes,
+    filename: str,
     openai_client: AsyncOpenAI,
     settings: Settings,
-) -> tuple[str, str, str | None]:
-    """Primary path: gpt-4o-transcribe-diarize gives speaker labels, then a chat model translates the lines.
-
-    Returns (original_formatted, translated_formatted, source_lang).
-    """
-    resp = await openai_client.audio.transcriptions.create(
-        model=settings.model_diarize,
-        file=("audio.mp3", mp3_bytes),
-        response_format="diarized_json",
-        extra_body={"chunking_strategy": "auto"},
-    )
-
-    # Response is either pydantic-ish or dict-like; normalize.
-    raw = resp.model_dump() if hasattr(resp, "model_dump") else dict(resp)
-    segments = raw.get("segments") or []
-    source_lang = raw.get("language")
-
-    if not segments:
-        raise RuntimeError("diarize returned no segments")
-
-    original_formatted = _format_diarized_segments(segments)
-    if not original_formatted:
-        raise RuntimeError("diarize segments had no text")
-
-    translated = await translate_labelled_lines(original_formatted, openai_client, settings)
-    if translated is None:
-        raise RuntimeError("diarize-translate refused or returned empty")
-
-    return original_formatted, translated, source_lang
+) -> tuple[str, str, str]:
+    """Primary path: with speaker labels. Returns (original, translated, source_lang)."""
+    wav = await to_wav16k(file_bytes, _ext(filename) or "bin")
+    turns = await diarize_wav(wav, settings)
+    original, source_lang = await transcribe_by_speaker(wav, turns, openai_client, settings)
+    translated = original if source_lang == "en" else await translate_transcript(original, openai_client, settings)
+    return original, translated, source_lang
 
 
 async def _translate_fallback(
@@ -245,6 +220,7 @@ _RECOVERABLE_ERRORS = (
     openai_exc.BadRequestError,
     openai_exc.NotFoundError,
     openai_exc.APIError,
+    httpx.HTTPError,  # ml-service is down or too slow
     RuntimeError,
 )
 
@@ -255,13 +231,9 @@ async def translate_media(
     openai_client: AsyncOpenAI,
     settings: Settings,
 ) -> TranslateResult:
-    mp3_bytes = await _to_mp3(file_bytes, filename)
-    logger.info(f"audio normalized: {len(file_bytes)} bytes ({filename}) -> {len(mp3_bytes)} bytes (mp3)")
-
-    # Primary: diarize-aware pipeline (real speaker labels, same-lang transcription + translation).
     try:
         original_text, translated_text, source_lang = await _translate_diarize(
-            mp3_bytes, openai_client, settings
+            file_bytes, filename, openai_client, settings
         )
         return TranslateResult(
             translated_text=translated_text,
@@ -270,8 +242,10 @@ async def translate_media(
             original_text=original_text,
         )
     except _RECOVERABLE_ERRORS as e:
-        logger.warning(f"diarize path failed ({type(e).__name__}: {e}); falling back to transcribe+translate")
+        logger.warning(f"diarize path failed ({type(e).__name__}: {e}); falling back to text without speakers")
 
+    mp3_bytes = await _to_mp3(file_bytes, filename)
+    logger.info(f"audio normalized: {len(file_bytes)} bytes ({filename}) -> {len(mp3_bytes)} bytes (mp3)")
     original_text, translated_text, source_lang = await _translate_fallback(
         mp3_bytes, openai_client, settings
     )

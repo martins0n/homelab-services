@@ -3,16 +3,16 @@ swallow API errors and fall back to raw text, so a wrong parameter would go unno
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from openai import AsyncOpenAI
 from openai.resources.chat.completions import AsyncCompletions, Completions
 
 import ban_bot.gpt as spam
-import youtube_diarize
 import youtube_transcript
 from gmail_service import settings as gmail_settings
 from settings import Settings
 from summarizer import make_summary_single_call
 from utils import filter_context_size
-from video_translator import _translate_fallback, translate_labelled_lines
+from video_translator import _translate_fallback, translate_labelled_lines, translate_transcript
 
 
 def _response(text):
@@ -58,7 +58,7 @@ async def test_summaries_and_translation(chat):
     calls, _ = chat
     assert make_summary_single_call("text") == "ok"
     assert await youtube_transcript._summarize("x" * 30001, Settings()) == "ok"  # 2 chunks + combine
-    assert await youtube_diarize._translate_preserving_labels("Speaker 1: բարև", Settings()) == "Speaker 1: ok"
+    assert await translate_transcript("Speaker 1: բարև", AsyncOpenAI(api_key="x"), Settings()) == "Speaker 1: ok"
     assert len(calls) == 5
 
 
