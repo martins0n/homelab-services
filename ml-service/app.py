@@ -61,14 +61,19 @@ SHERPA_EMB_MODEL = os.environ.get(
 # length (a 28-min two-person interview -> 15 speakers), so this pass is allowed to
 # over-split and _merge_spurious_speakers cleans up. num_speakers bypasses both.
 SHERPA_THRESHOLD = float(os.environ.get("SHERPA_CLUSTER_THRESHOLD", "0.7"))
-# Second pass. A detected speaker is real only with at least MIN_SPEAKER_SEC of
-# speech and MIN_SPEAKER_SHARE of the total; two real speakers are the same person
-# above MERGE_SIMILARITY (cosine of voiceprints). Tuned on long recordings (2-person
-# interviews, 4-person AMI meetings) and 12 VoxConverse clips. The floor must scale
-# with length: a fixed 10 s swallowed real speakers in short many-voice clips.
-MIN_SPEAKER_SEC = 3.0
+# Second pass (_merge_spurious_speakers), similarities are cosines of voiceprints.
+# Two detected speakers are one person above MERGE_SIMILARITY. What is left is a real
+# speaker with 2% of all speech (at least 5 s, at most 20 s needed), or with 5 s if
+# the voice is unlike everybody else's (below DISTINCT_SIMILARITY).
+# Tuned by cross-validation on 72 hand-labelled recordings (VoxConverse, AMI) and 4
+# labelled by pyannote community-1. On 18 untouched hand-labelled VoxConverse clips
+# DER is 10.3%, community-1 gets 9.2%.
+MERGE_SIMILARITY = 0.7
+DISTINCT_SIMILARITY = 0.55
+MIN_SPEAKER_SEC = 5.0
 MIN_SPEAKER_SHARE = 0.02
-MERGE_SIMILARITY = 0.65
+MAX_SPEAKER_FLOOR_SEC = 20.0
+VOICEPRINT_WINDOWS = 4
 SHERPA_NUM_THREADS = int(os.environ.get("SHERPA_NUM_THREADS", "4"))
 
 TARGET_SR = 16000
@@ -213,9 +218,8 @@ def _read_wav_16k_mono(path: str):
 
 
 def _voiceprints(audio, turns: list[dict]):
-    """Per turn, the duration-weighted sum of unit speaker embeddings of up to two
-    3-second windows. Two are enough: embedding every window costs ~4x more and
-    scored the same."""
+    """Per turn, the duration-weighted sum of unit speaker embeddings of its first
+    VOICEPRINT_WINDOWS 3-second windows."""
     global _embedder
     import numpy as np
     import sherpa_onnx
@@ -231,7 +235,7 @@ def _voiceprints(audio, turns: list[dict]):
     for t in turns:
         start, end = int(t["start"] * TARGET_SR), int(t["end"] * TARGET_SR)
         total = np.zeros(_embedder.dim)
-        for s in (start, start + window):
+        for s in range(start, start + VOICEPRINT_WINDOWS * window, window):
             e = min(s + window, end)
             if s != start and e - s < 0.4 * TARGET_SR:
                 break
@@ -246,29 +250,27 @@ def _voiceprints(audio, turns: list[dict]):
 
 
 def _merge_spurious_speakers(audio, turns: list[dict]) -> list[dict]:
-    """Fix the over-split speaker labels of threshold clustering: drop speakers with
-    too little speech, merge the ones that sound alike, then give every turn to the
-    closest remaining voice."""
+    """Fix the over-split speaker labels of threshold clustering: merge speakers that
+    sound alike, drop the leftovers with too little speech, then give every turn to
+    the closest remaining voice. Merging goes first: in a 3-hour recording a real
+    speaker can arrive as many fragments, each too small to survive on its own."""
     import numpy as np
 
     if len({t["speaker"] for t in turns}) < 2:
         return turns
     prints = _voiceprints(audio, turns)
-    speech: dict[str, float] = {}
+    length = np.array([t["end"] - t["start"] for t in turns])
     members: dict[str, list[int]] = {}
     for i, t in enumerate(turns):
-        speech[t["speaker"]] = speech.get(t["speaker"], 0.0) + t["end"] - t["start"]
         members.setdefault(t["speaker"], []).append(i)
-    total = sum(speech.values())
-    floor = max(MIN_SPEAKER_SEC, MIN_SPEAKER_SHARE * total)
-    groups = [members[s] for s in speech if speech[s] >= floor] or [members[max(speech, key=speech.get)]]
+    groups = list(members.values())
 
-    def centroids():
-        c = np.array([prints[g].sum(axis=0) for g in groups])
+    def centroids(gs):
+        c = np.array([prints[g].sum(axis=0) for g in gs])
         return c / np.linalg.norm(c, axis=1, keepdims=True)
 
     while len(groups) > 1:
-        c = centroids()
+        c = centroids(groups)
         sim = c @ c.T
         np.fill_diagonal(sim, -1.0)
         a, b = np.unravel_index(sim.argmax(), sim.shape)
@@ -277,8 +279,17 @@ def _merge_spurious_speakers(audio, turns: list[dict]) -> list[dict]:
         groups[a] = groups[a] + groups[b]
         del groups[b]
 
-    closest = (prints @ centroids().T).argmax(axis=1)
-    logger.info("speakers: %d after clustering -> %d after merging", len(speech), len(groups))
+    speech = [length[g].sum() for g in groups]
+    floor = max(MIN_SPEAKER_SEC, min(MIN_SPEAKER_SHARE * length.sum(), MAX_SPEAKER_FLOOR_SEC))
+    kept = [g for g, sec in zip(groups, speech) if sec >= floor] or [groups[int(np.argmax(speech))]]
+    main = centroids(kept)
+    kept += [
+        g for g, sec in zip(groups, speech)
+        if MIN_SPEAKER_SEC <= sec < floor and (main @ centroids([g])[0]).max() < DISTINCT_SIMILARITY
+    ]
+
+    closest = (prints @ centroids(kept).T).argmax(axis=1)
+    logger.info("speakers: %d after clustering -> %d after merging", len(members), len(kept))
     return [{**t, "speaker": f"SPEAKER_{k:02d}"} for t, k in zip(turns, closest)]
 
 
