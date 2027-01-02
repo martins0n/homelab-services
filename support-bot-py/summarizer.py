@@ -1,11 +1,5 @@
 import goose3
-from langchain.chains.combine_documents.stuff import StuffDocumentsChain
-from langchain.chains.llm import LLMChain
-from langchain.chains.summarize import load_summarize_chain
-from langchain.chat_models import ChatOpenAI
-from langchain.docstore.document import Document
-from langchain.text_splitter import TokenTextSplitter
-from langchain_core.prompts import PromptTemplate
+from openai import OpenAI
 
 from settings import Settings
 
@@ -17,43 +11,18 @@ def extract_text(url):
     article = g.extract(url)
     return article.cleaned_text
 
-def make_summary(text: str) -> str:
-    
-    llm = ChatOpenAI(
-        model_name=settings.model_summarizer,
-        api_key=settings.openai_api_key,
-    )
-    text_splitter = TokenTextSplitter(model_name=settings.model_summarizer)
-    
-    
-    texts = text_splitter.split_text(text)
-
-
-    docs = [Document(page_content=text) for text in texts]
-    
-
-    chain = load_summarize_chain(llm, chain_type="map_reduce", verbose=True)
-
-    return chain.run(docs)
-
 def make_summary_single_call(text):
-
-
-    prompt_template = """Write top 5 key ideas and a concise summary of the following:
+    prompt = f"""Write top 5 key ideas and a concise summary of the following:
     "{text}"
     TOP 5 KEY IDEAS:
     CONCISE SUMMARY:"""
-    
-    prompt = PromptTemplate.from_template(prompt_template)
 
-    llm = ChatOpenAI(temperature=0, model_name=settings.model_summarizer, api_key=settings.openai_api_key)
-    llm_chain = LLMChain(llm=llm, prompt=prompt, verbose=True)
-
-    stuff_chain = StuffDocumentsChain(llm_chain=llm_chain, document_variable_name="text")
-
-    docs = [Document(page_content=text)]
-
-    return stuff_chain.run(docs)
+    response = OpenAI(api_key=settings.openai_api_key).chat.completions.create(
+        model=settings.model_summarizer,
+        messages=[{"role": "user", "content": prompt}],
+        reasoning_effort=settings.reasoning_effort,
+    )
+    return response.choices[0].message.content
 
 def summary_url(url):
     text = extract_text(url)

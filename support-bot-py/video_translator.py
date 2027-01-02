@@ -1,6 +1,6 @@
 import asyncio
-import base64
 import os
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -10,48 +10,6 @@ from loguru import logger
 from openai import AsyncOpenAI
 
 from settings import Settings
-
-_E2E_PROMPT = """\
-Give me the English version of what is spoken in this audio. If the speakers are already using English, just write their words. If they are using any other language, express the meaning in English.
-
-Formatting:
-- If multiple people speak, begin each turn on a new line with "Speaker 1:", "Speaker 2:", etc., consistent by voice.
-- If one person speaks, write plain English with no speaker labels.
-- Begin your reply with the first spoken word. No introduction, no "Here is", no "Translation:", no quotation marks.
-"""
-
-
-_PREAMBLE_STRIPPERS = (
-    "here is the english version",
-    "here is the english translation",
-    "here's the english version",
-    "here's the english translation",
-    "here is the transcription",
-    "here is the content translated",
-    "here is the translation",
-    "here's the transcription",
-    "translation:",
-    "english translation:",
-    "transcription:",
-)
-
-
-def _strip_preamble(text: str) -> str:
-    """Defensively remove any 'Here is the translation:' style preamble and surrounding quotes."""
-    if not text:
-        return text
-    stripped = text.strip()
-
-    lines = stripped.split("\n", 1)
-    first = lines[0].lower().strip().rstrip(":").rstrip(".")
-    rest = lines[1] if len(lines) > 1 else ""
-    if any(first.startswith(p.rstrip(":")) for p in _PREAMBLE_STRIPPERS):
-        stripped = rest.lstrip()
-
-    if len(stripped) >= 2 and stripped[0] in ('"', "'", "«") and stripped[-1] in ('"', "'", "»"):
-        stripped = stripped[1:-1].strip()
-
-    return stripped
 
 _REFUSAL_PHRASES = (
     "i can't assist",
@@ -68,18 +26,54 @@ _REFUSAL_PHRASES = (
 @dataclass
 class TranslateResult:
     translated_text: str
-    path_used: str  # "diarize" | "e2e" | "fallback"
+    path_used: str  # "diarize" | "fallback"
     source_lang: str | None = None
     original_text: str | None = None
 
 
 _DIARIZE_TRANSLATE_PROMPT = """\
-You are given a diarized transcript where each line begins with a speaker label like "Speaker 1:" or "Speaker 2:".
+You are given a transcript of a conversation. Each line is one turn and begins with its number, like "[3] text".
 
-Translate it to English. Keep every speaker label exactly as-is (same number, same "Speaker N:" format, one per line). Only the content after the label should be translated. If the content is already in English, keep it verbatim.
+Translate it to English. Write exactly one output line per input line, beginning with the same number. Translate each line in place: never split a line, merge lines or move text between them, even if a line seems to contain a reply from somebody else. If a line is already in English, keep it verbatim.
 
-Output only the translated transcript, no preamble.
+Output only the numbered lines, no preamble.
 """
+
+_LABELLED_LINE_RE = re.compile(r"^(Speaker \d+: ?)?(.*)$")
+_NUMBERED_LINE_RE = re.compile(r"^\s*\[(\d+)\]\s*(.*)$")
+
+
+async def translate_labelled_lines(text: str, client: AsyncOpenAI, settings: Settings) -> str | None:
+    """Translate 'Speaker N: text' lines to English; None if the model refused.
+
+    The model sees numbers instead of labels and the labels are put back here. Asked to
+    keep the labels itself, it sometimes adds a turn and swaps the speakers after it."""
+    lines = [_LABELLED_LINE_RE.match(ln).groups() for ln in text.split("\n")]
+    resp = await client.chat.completions.create(
+        model=settings.model_transcript,
+        messages=[
+            {"role": "system", "content": _DIARIZE_TRANSLATE_PROMPT},
+            {"role": "user", "content": "\n".join(f"[{i}] {body}" for i, (_, body) in enumerate(lines, 1))},
+        ],
+        max_completion_tokens=16000,
+        reasoning_effort=settings.reasoning_effort,
+    )
+    answer = (resp.choices[0].message.content or "").strip()
+    if not answer or _is_refusal(answer):
+        return None
+
+    translated: dict[int, str] = {}
+    number = 1
+    for ln in answer.split("\n"):
+        m = _NUMBERED_LINE_RE.match(ln)
+        if m:
+            number, ln = int(m[1]), m[2]
+        translated[number] = f"{translated.get(number, '')} {ln.strip()}".strip()
+
+    missing = [i for i in range(1, len(lines) + 1) if not translated.get(i)]
+    if missing:
+        logger.warning(f"translate: {len(missing)} of {len(lines)} lines came back empty, keeping the original")
+    return "\n".join(f"{label or ''}{translated.get(i) or body}" for i, (label, body) in enumerate(lines, 1))
 
 
 def _format_diarized_segments(segments: list[dict]) -> str:
@@ -114,7 +108,7 @@ def _ext(filename: str) -> str:
 async def _to_mp3(file_bytes: bytes, filename: str) -> bytes:
     """Transcode any audio/video to 16kHz mono mp3 via ffmpeg.
 
-    gpt-4o-mini-audio-preview only accepts wav/mp3, and whisper-class endpoints
+    gpt-audio only accepts wav/mp3, and the transcription endpoints
     have been observed to 500 on some Telegram mp4 files. Normalizing to mp3
     unblocks both paths.
     """
@@ -169,7 +163,7 @@ async def _translate_diarize(
     openai_client: AsyncOpenAI,
     settings: Settings,
 ) -> tuple[str, str, str | None]:
-    """Primary path: gpt-4o-transcribe-diarize gives speaker labels, then chat completion translates preserving labels.
+    """Primary path: gpt-4o-transcribe-diarize gives speaker labels, then a chat model translates the lines.
 
     Returns (original_formatted, translated_formatted, source_lang).
     """
@@ -192,47 +186,11 @@ async def _translate_diarize(
     if not original_formatted:
         raise RuntimeError("diarize segments had no text")
 
-    translate_resp = await openai_client.chat.completions.create(
-        model=settings.model_transcript,
-        messages=[
-            {"role": "system", "content": _DIARIZE_TRANSLATE_PROMPT},
-            {"role": "user", "content": original_formatted},
-        ],
-        max_tokens=16000,
-    )
-    translated = (translate_resp.choices[0].message.content or "").strip()
-    if _is_refusal(translated):
-        raise RuntimeError(f"diarize-translate refused: {translated[:120]}")
-    if not translated:
-        raise RuntimeError("diarize-translate returned empty")
+    translated = await translate_labelled_lines(original_formatted, openai_client, settings)
+    if translated is None:
+        raise RuntimeError("diarize-translate refused or returned empty")
 
     return original_formatted, translated, source_lang
-
-
-async def _translate_e2e(
-    mp3_bytes: bytes,
-    openai_client: AsyncOpenAI,
-    model: str,
-) -> str:
-    audio_b64 = base64.b64encode(mp3_bytes).decode()
-    messages = [{
-        "role": "user",
-        "content": [
-            {"type": "text", "text": _E2E_PROMPT},
-            {"type": "input_audio", "input_audio": {"data": audio_b64, "format": "mp3"}},
-        ],
-    }]
-    resp = await openai_client.chat.completions.create(
-        model=model,
-        modalities=["text"],
-        messages=messages,
-    )
-    text = resp.choices[0].message.content
-    if _is_refusal(text):
-        raise RuntimeError(f"e2e path refused: {text[:120] if text else ''}")
-    if not text:
-        raise RuntimeError("e2e path returned empty content")
-    return _strip_preamble(text)
 
 
 async def _translate_fallback(
@@ -246,8 +204,9 @@ async def _translate_fallback(
         response_format="json",
     )
     original_text = (transcription.text or "").strip()
-    # gpt-4o-mini-transcribe does not return `language` in json mode; whisper-1 does.
-    source_lang = getattr(transcription, "language", None) or "unknown"
+    # gpt-transcribe returns languages=[{"code": "fr"}], empty when it is not sure.
+    languages = transcription.model_dump().get("languages") or []
+    source_lang = languages[0]["code"] if languages else "unknown"
 
     if not original_text:
         raise RuntimeError("fallback: empty transcription")
@@ -269,7 +228,8 @@ async def _translate_fallback(
                     "Output only the translation, no preamble.\n\n" + chunk
                 ),
             }],
-            max_tokens=16000,
+            max_completion_tokens=16000,
+            reasoning_effort=settings.reasoning_effort,
         )
         chunk_text = resp.choices[0].message.content or ""
         if _is_refusal(chunk_text):
@@ -310,16 +270,7 @@ async def translate_media(
             original_text=original_text,
         )
     except _RECOVERABLE_ERRORS as e:
-        logger.warning(f"diarize path failed ({type(e).__name__}: {e}); trying e2e audio-preview")
-
-    # Secondary: single-call audio-preview (no speaker labels, but works as last-resort).
-    try:
-        translated = await _translate_e2e(
-            mp3_bytes, openai_client, settings.model_audio_translator
-        )
-        return TranslateResult(translated_text=translated, path_used="e2e")
-    except _RECOVERABLE_ERRORS as e:
-        logger.warning(f"e2e path failed ({type(e).__name__}: {e}); falling back to transcribe+translate")
+        logger.warning(f"diarize path failed ({type(e).__name__}: {e}); falling back to transcribe+translate")
 
     original_text, translated_text, source_lang = await _translate_fallback(
         mp3_bytes, openai_client, settings

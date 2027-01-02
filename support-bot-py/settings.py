@@ -15,12 +15,16 @@ class Settings(BaseSettings):
     spam_list: str | None = None
     telegram_spam_bot_token: str | None = None
     x_telegram_spam_bot_header: str | None = None
-    model: str = "gpt-4o-mini"
-    model_summarizer: str = "gpt-4o-mini"
-    model_spam: str = "gpt-4o-mini"
-    model_transcript: str = "gpt-4o-mini"
-    model_audio_translator: str = "gpt-4o-mini-audio-preview"
-    model_transcription: str = "gpt-4o-mini-transcribe"
+    # GPT-6 models reject max_tokens (use max_completion_tokens) and any non-default
+    # temperature. Without reasoning_effort they default to "medium": slower, and the
+    # reasoning tokens count against max_completion_tokens.
+    model: str = "gpt-6-luna"
+    model_summarizer: str = "gpt-6-luna"
+    model_spam: str = "gpt-6-luna"
+    model_transcript: str = "gpt-6-luna"
+    reasoning_effort: str = "none"
+    model_transcription: str = "gpt-transcribe"
+    # OpenAI shuts this down on 2027-02-26 and has no other model with speaker labels.
     model_diarize: str = "gpt-4o-transcribe-diarize"
     x_telegram_bot_header: str
     openai_api_key: str

@@ -237,7 +237,9 @@ async def handle_default(msg: TelegramMessage):
     )
 
     response = await openai.chat.completions.create(
-        model=settings.model, messages=messages_to_send
+        model=settings.model,
+        messages=messages_to_send,
+        reasoning_effort=settings.reasoning_effort,
     )
     logger.info(f"Response: {response}")
     answer = response.choices[0].message.content
@@ -280,6 +282,7 @@ async def handle_summary(chat_id, matched):
                 "content": f"Make a summary of the following text:\n\n{matched}\n\n",
             }
         ],
+        reasoning_effort=settings.reasoning_effort,
     )
     summary = response.choices[0].message.content
     await telegram_bot.send_message(chat_id, summary)
@@ -295,7 +298,9 @@ async def handle_summary_url(chat_id, matched):
 async def handle_prompt(chat_id, matched):
     logger.info(f"Received /prompt command with text: {matched}")
     response = await openai.chat.completions.create(
-        model=settings.model, messages=[{"role": "user", "content": matched}]
+        model=settings.model,
+        messages=[{"role": "user", "content": matched}],
+        reasoning_effort=settings.reasoning_effort,
     )
     logger.info(f"Prompt response: {response}")
     prompt_response = response.choices[0].message.content

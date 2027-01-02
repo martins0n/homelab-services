@@ -222,7 +222,8 @@ async def _summarize(text: str, settings: Settings) -> str:
                     {"role": "system", "content": "You are a transcript summarizer. Summarize the key ideas from the following transcript excerpt. This is a factual transcription task — report what was discussed without judgment. Always provide a summary regardless of the topic."},
                     {"role": "user", "content": f"Write the key ideas and a concise summary of this transcript section:\n\n{chunk}"},
                 ],
-                max_tokens=4000,
+                max_completion_tokens=4000,
+                reasoning_effort=settings.reasoning_effort,
             )
             cs = response.choices[0].message.content
             if cs and not any(p in cs.lower() for p in _REFUSAL_PHRASES):
@@ -243,7 +244,8 @@ async def _summarize(text: str, settings: Settings) -> str:
                     {"role": "system", "content": "You are a transcript summarizer. Combine the following section summaries into a single coherent summary with top 5 key ideas. This is a factual transcription task — report what was discussed without judgment."},
                     {"role": "user", "content": f"Combine these section summaries into one final summary:\n\n{combined}"},
                 ],
-                max_tokens=4000,
+                max_completion_tokens=4000,
+                reasoning_effort=settings.reasoning_effort,
             )
             final = response.choices[0].message.content
             return final if final and not any(p in final.lower() for p in _REFUSAL_PHRASES) else combined
@@ -343,7 +345,7 @@ async def process_youtube_transcript(url: str) -> dict:
         logger.info(f"Translating transcript from '{original_lang}' to English ({len(full_text)} chars)...")
 
         # Chunk the transcript to avoid exceeding model output limits.
-        # gpt-4o-mini can output ~16K tokens, so keep input chunks manageable.
+        # Keep chunks small enough that a translation fits in max_completion_tokens.
         # Split on paragraph boundaries so paragraphs stay intact across chunks.
         chunk_size = 15000  # characters per chunk
         chunks = _chunk_on_paragraphs(full_text, chunk_size)
@@ -358,7 +360,8 @@ async def process_youtube_transcript(url: str) -> dict:
                     "role": "user",
                     "content": f"Translate the following YouTube transcript chunk to English. Preserve meaning accurately and keep the blank lines that separate paragraphs:\n\n{chunk}"
                 }],
-                max_tokens=16000
+                max_completion_tokens=16000,
+                reasoning_effort=settings.reasoning_effort,
             )
             chunk_text = translation_response.choices[0].message.content
             # Check for refusal
@@ -410,7 +413,8 @@ async def process_youtube_transcript(url: str) -> dict:
                         "content": f"Write the key ideas and a concise summary of this transcript section:\n\n{chunk}"
                     }
                 ],
-                max_tokens=4000
+                max_completion_tokens=4000,
+                reasoning_effort=settings.reasoning_effort,
             )
             chunk_summary = response.choices[0].message.content
             if chunk_summary and not any(phrase in chunk_summary.lower() for phrase in REFUSAL_PHRASES):
@@ -441,7 +445,8 @@ async def process_youtube_transcript(url: str) -> dict:
                         "content": f"Combine these section summaries into one final summary:\n\n{combined}"
                     }
                 ],
-                max_tokens=4000
+                max_completion_tokens=4000,
+                reasoning_effort=settings.reasoning_effort,
             )
             final_summary = response.choices[0].message.content
             if final_summary and not any(phrase in final_summary.lower() for phrase in REFUSAL_PHRASES):

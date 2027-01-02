@@ -22,7 +22,10 @@ class Message(TypedDict):
 def filter_context_size(
     messages: list[Message], context_size: int, model: str
 ) -> list[Message]:
-    tokenizer = tiktoken.encoding_for_model(model)
+    try:
+        tokenizer = tiktoken.encoding_for_model(model)
+    except KeyError:  # tiktoken does not know models newer than itself
+        tokenizer = tiktoken.get_encoding("o200k_base")
 
     messages_length = [len(tokenizer.encode(m["content"])) for m in messages]
 

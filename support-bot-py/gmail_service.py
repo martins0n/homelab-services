@@ -405,7 +405,8 @@ Only respond with "No significant content found in these emails" if the emails c
                             "content": prompt_content
                         }
                     ],
-                    max_tokens=4000
+                    max_completion_tokens=4000,
+                    reasoning_effort=settings.reasoning_effort,
                 )
 
                 summary = response.choices[0].message.content.strip()

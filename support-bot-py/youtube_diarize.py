@@ -25,7 +25,7 @@ from youtube_transcript_api import NoTranscriptFound, YouTubeTranscriptApi
 
 from settings import Settings
 from tts_client import voice_for_speaker
-from video_translator import _DIARIZE_TRANSLATE_PROMPT, _is_refusal
+from video_translator import translate_labelled_lines
 from youtube import get_youtube_id
 from youtube_transcript import _create_telegraph_pages, _summarize
 
@@ -220,16 +220,7 @@ async def _translate_preserving_labels(text: str, settings: Settings) -> str:
     out = []
     for i, chunk in enumerate(chunks):
         logger.info(f"diarize-translate chunk {i + 1}/{len(chunks)} ({len(chunk)} chars)")
-        resp = await client.chat.completions.create(
-            model=settings.model_transcript,
-            messages=[
-                {"role": "system", "content": _DIARIZE_TRANSLATE_PROMPT},
-                {"role": "user", "content": chunk},
-            ],
-            max_tokens=16000,
-        )
-        t = (resp.choices[0].message.content or "").strip()
-        out.append(chunk if _is_refusal(t) or not t else t)
+        out.append(await translate_labelled_lines(chunk, client, settings) or chunk)
     return "\n".join(out)
 
 
