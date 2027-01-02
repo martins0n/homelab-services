@@ -15,6 +15,11 @@ class Settings(BaseSettings):
     spam_list: str | None = None
     telegram_spam_bot_token: str | None = None
     x_telegram_spam_bot_header: str | None = None
+    # Who gets the spam reports with the ban / not spam buttons: a user id (they must
+    # press Start in the spam bot first) or a group id. None = no reports.
+    spam_admin_chat_id: int | None = None
+    ban_after_spam_verdicts: int = 2
+    spam_window_hours: int = 24
     # GPT-6 models reject max_tokens (use max_completion_tokens) and any non-default
     # temperature. Without reasoning_effort they default to "medium": slower, and the
     # reasoning tokens count against max_completion_tokens.
